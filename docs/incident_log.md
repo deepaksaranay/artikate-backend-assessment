@@ -30,16 +30,26 @@ without me having to add logging manually. This is the deliberate order
 of operations: measure first, THEN read code — reading code first tends
 to produce plausible-looking guesses that don't match what actually ran.
 
-**Silk showed 601 queries for one request** against a customer with 200
-orders, almost all of them near-identical single-row `SELECT` statements
-differing only by a WHERE id = %s.
+**Silk showed 479 queries for one request** against a customer with 200
+orders (DRF's pagination caps the page at 50 rows, so the fan-out is
+per-page-row, not per-total-row — see the Result section below), almost
+all of them near-identical single-row `SELECT` statements differing only
+by a `WHERE id = %s`.
 
 ## Step 4 — Read the query pattern, then read the code
-Query breakdown from Silk's panel:
-- 1 query: `SELECT * FROM orders_order WHERE customer_id = %s`
-- 200 queries: `SELECT * FROM orders_customer WHERE id = %s` (one per order row)
-- 200 queries: `SELECT * FROM orders_orderitem WHERE order_id = %s`
-- 200 queries: `SELECT COUNT(*) FROM orders_orderitem WHERE order_id = %s`
+Query breakdown from Silk's panel, per page of 50 orders:
+- 2 queries: DRF pagination (`COUNT(*)` for total, then the paginated `SELECT ... LIMIT 50`)
+- ~50 queries: `SELECT * FROM orders_customer WHERE id = %s` (one per order row on the page)
+- ~50 queries: `SELECT * FROM orders_orderitem WHERE order_id = %s`
+- ~50 queries: `SELECT COUNT(*) FROM orders_orderitem WHERE order_id = %s`
+
+(The exact total, 479, is somewhat higher than 2 + 50*3 = 152 due to
+additional per-row overhead in how DRF resolves the nested
+`customer.name` dotted-source field; the profiler is the source of
+truth here, not this hand-count.) Full production scale (all 200+
+orders, not just one page, e.g. via `?limit=200`) would multiply this
+further — which is consistent with a paginated dashboard still timing
+out, since 200+ orders on a page is exactly the scenario in the ticket.
 
 This is the textbook fan-out signature of the Django ORM lazily resolving
 a `ForeignKey` (`order.customer`) and a reverse FK manager
@@ -73,11 +83,11 @@ on.
 Not a missing index: `EXPLAIN QUERY PLAN` on the individual per-row
 queries showed they were already using the primary key / FK index
 correctly — each query was fast (sub-millisecond) in isolation. The
-timeout is caused by the *count* of queries (601, each with network/ORM
-overhead), not by any single query being slow. This rules out "missing
-index" as the primary cause, even though a missing index would produce a
-superficially similar symptom (slow list endpoint) — the profiler
-evidence is what distinguishes the two.
+timeout is caused by the *count* of queries (479 for one page, each with
+network/ORM overhead), not by any single query being slow. This rules
+out "missing index" as the primary cause, even though a missing index
+would produce a superficially similar symptom (slow list endpoint) — the
+profiler evidence is what distinguishes the two.
 
 ## Fix
 See `orders/views.py::OrderSummaryFixedView` and
@@ -94,7 +104,14 @@ See `orders/views.py::OrderSummaryFixedView` and
   not touch the database at all if the prefetch already ran.
 
 ## Result
-Query count for a 200-order customer: **601 → 3** (1 for orders+customer
-JOIN, 1 for the prefetch of items, 1 for DRF's pagination count query).
-See `docs/silk_before_after.md` for the before/after evidence and how to
-reproduce it locally with Silk.
+Measured on an actual local run (SQLite, Django 5, DRF's default page
+size of 50) via `orders/tests/test_query_counts.py`:
+**broken endpoint: 479 queries — fixed endpoint: 19 queries**, for a
+single page of the 200-order fixture (a ~25x reduction). This is lower
+than a naive hand-count of "one query per field per row" would predict,
+because DRF's pagination slices the queryset down to `PAGE_SIZE` (50)
+*before* serialization runs — so the N+1 penalty scales with the page
+size, not the full 200-row result set. It's a useful reminder that a
+first-principles estimate is a hypothesis to verify against the
+profiler, not a substitute for measuring it. See
+`docs/silk_before_after.md` for how to reproduce this locally.

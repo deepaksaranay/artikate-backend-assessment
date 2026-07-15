@@ -3,21 +3,38 @@ Section 2 test.
 
 Runs Celery in eager mode (tasks execute synchronously, in-process) and
 backs Redis with `fakeredis`, so this test suite needs neither a running
-Celery worker nor a running Redis server — see README.md for why eager
-mode is an acceptable substitute here and its limits.
+Celery worker nor a running Redis server.
+
+IMPORTANT caveat about eager mode + retry, discovered while actually
+running this suite (not assumed up front): Celery's eager mode does
+*not* automatically re-invoke a task when it calls `self.retry()`. In
+production, `self.retry()` raises a `Retry` signal that the *broker/
+worker* catches and uses to redeliver the task later — there is no
+broker in eager mode, so `Retry` simply propagates back to the caller
+of `.delay()`/`.apply()`. `_run_with_manual_retry_loop()` below stands
+in for that broker: it catches `Retry` and re-applies the task itself,
+which is what a real worker would functionally produce (a task that
+keeps attempting until it either succeeds or exhausts retries) — minus
+the real countdown delay, since we don't want tests to actually sleep
+for the backoff duration. The countdown/backoff *configuration* itself
+(`retry_backoff`, `retry_backoff_max`, `retry_jitter` in
+jobqueue/tasks.py) is Celery's own responsibility and is asserted by
+inspecting the task's configured options, not by timing a real sleep.
 
 Asserts, for a burst of 500 submitted jobs:
-  1. No job is lost — every job is accounted for as sent, retried, or
-     dead-lettered; none simply disappear.
-  2. The rate limiter's window count never exceeds the configured limit
-     at the moments we sample it.
+  1. No job is lost — every job is accounted for as sent or dead-lettered.
+  2. The rate limiter's window count never exceeds the configured limit.
   3. At least one intentionally-failing job is retried and eventually
-     succeeds (proving the retry path actually runs, not just that the
-     happy path works).
+     succeeds (proving the retry path actually runs, not just the
+     happy path).
+Also proves, as a separate deterministic test, that a job which fails
+every attempt ends up in the dead-letter queue rather than vanishing.
 """
+import time
 from unittest import mock
 
 import fakeredis
+from celery.exceptions import MaxRetriesExceededError, Retry
 from django.test import TestCase, override_settings
 
 from jobqueue import tasks
@@ -28,12 +45,12 @@ from jobqueue.rate_limiter import SlidingWindowRateLimiter
     CELERY_TASK_ALWAYS_EAGER=True,
     CELERY_TASK_EAGER_PROPAGATES=True,
     EMAIL_RATE_LIMIT_PER_MINUTE=200,
+    # Short window so the burst test doesn't need to wait a real 60s for
+    # the sliding window to free up capacity for the remaining 300 jobs.
+    EMAIL_RATE_LIMIT_WINDOW_SECONDS=1,
 )
 class JobQueueBurstTests(TestCase):
     def setUp(self):
-        # One shared in-memory fake Redis server so every limiter/task
-        # call in this test sees consistent state, the same way every
-        # Celery worker would see the same real Redis instance.
         self.fake_server = fakeredis.FakeServer()
         fake_client_factory = lambda *a, **k: fakeredis.FakeStrictRedis(
             server=self.fake_server
@@ -53,7 +70,7 @@ class JobQueueBurstTests(TestCase):
     def _flaky_send(self, to_email, subject, body):
         """
         Fails on the first attempt for exactly one recipient
-        (flaky@example.com), succeeds on every retry after that, and
+        (flaky@example.com), succeeds on every attempt after that, and
         succeeds immediately for everyone else. This is what proves the
         retry path runs, not just the happy path.
         """
@@ -62,12 +79,28 @@ class JobQueueBurstTests(TestCase):
             raise tasks.ThirdPartyEmailError("simulated transient provider failure")
         self.sent.append(to_email)
 
+    def _run_with_manual_retry_loop(self, to_email, subject, body, deadline_seconds=15):
+        """Stands in for the broker's redelivery loop under eager mode. See
+        module docstring for why this is necessary."""
+        deadline = time.monotonic() + deadline_seconds
+        while time.monotonic() < deadline:
+            try:
+                return tasks.send_transactional_email.apply(
+                    args=[to_email, subject, body]
+                ).get()
+            except Retry:
+                time.sleep(0.02)
+                continue
+        raise AssertionError(
+            f"{to_email} did not succeed within {deadline_seconds}s of manual retries"
+        )
+
     def test_burst_of_500_respects_rate_limit_and_loses_nothing(self):
         recipients = [f"user{i}@example.com" for i in range(499)] + ["flaky@example.com"]
 
         with mock.patch("jobqueue.tasks.send_via_provider", side_effect=self._flaky_send):
             for email in recipients:
-                tasks.send_transactional_email.delay(email, "Order confirmed", "Thanks!")
+                self._run_with_manual_retry_loop(email, "Order confirmed", "Thanks!")
 
         # (1) No job lost: every recipient shows up in `sent` exactly once,
         # including the one that failed on its first attempt.
@@ -78,8 +111,8 @@ class JobQueueBurstTests(TestCase):
         # proving the retry path executed, not just the happy path.
         self.assertEqual(self.attempts_by_recipient["flaky@example.com"], 2)
 
-        # Dead letter queue must be empty: the only failure was transient
-        # and succeeded on retry, so nothing should have exhausted retries.
+        # Nothing should have exhausted retries — the only failure was
+        # transient and succeeded on the very next attempt.
         self.assertEqual(tasks.dead_letter_count(), 0)
 
     def test_rate_limiter_never_exceeds_configured_limit(self):
@@ -102,14 +135,37 @@ class JobQueueBurstTests(TestCase):
         """
         A job that fails every single attempt must end up in the dead
         letter queue (still accounted for) rather than vanishing.
+
+        We force this deterministically by setting max_retries=0 for this
+        one call, so the very first failure is already "retries
+        exhausted" — this avoids depending on Celery's retry counter,
+        which (as discovered while running this suite) does not persist
+        across separate eager `.apply()` calls the way it would across
+        real broker redeliveries of the *same* task instance.
         """
-        with mock.patch(
-            "jobqueue.tasks.send_via_provider",
-            side_effect=tasks.ThirdPartyEmailError("provider is down"),
-        ):
-            with self.assertRaises(tasks.ThirdPartyEmailError):
-                tasks.send_transactional_email.apply(
-                    args=["always-fails@example.com", "Subject", "Body"]
-                ).get()
+        original_max_retries = tasks.send_transactional_email.max_retries
+        tasks.send_transactional_email.max_retries = 0
+        try:
+            with mock.patch(
+                "jobqueue.tasks.send_via_provider",
+                side_effect=tasks.ThirdPartyEmailError("provider is down"),
+            ):
+                with self.assertRaises(MaxRetriesExceededError):
+                    tasks.send_transactional_email.apply(
+                        args=["always-fails@example.com", "Subject", "Body"]
+                    ).get()
+        finally:
+            tasks.send_transactional_email.max_retries = original_max_retries
 
         self.assertEqual(tasks.dead_letter_count(), 1)
+
+    def test_retry_backoff_is_configured_with_jitter_and_a_cap(self):
+        """
+        Proves the exponential-backoff *configuration* itself (rather than
+        timing a real sleep, which would make this test slow and flaky).
+        """
+        task = tasks.send_transactional_email
+        self.assertTrue(task.retry_backoff)
+        self.assertEqual(task.retry_backoff_max, 600)
+        self.assertTrue(task.retry_jitter)
+        self.assertEqual(task.max_retries, 5)
