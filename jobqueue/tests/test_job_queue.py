@@ -34,7 +34,7 @@ import time
 from unittest import mock
 
 import fakeredis
-from celery.exceptions import MaxRetriesExceededError, Retry
+from celery.exceptions import Retry
 from django.test import TestCase, override_settings
 
 from jobqueue import tasks
@@ -139,9 +139,17 @@ class JobQueueBurstTests(TestCase):
         We force this deterministically by setting max_retries=0 for this
         one call, so the very first failure is already "retries
         exhausted" — this avoids depending on Celery's retry counter,
-        which (as discovered while running this suite) does not persist
-        across separate eager `.apply()` calls the way it would across
-        real broker redeliveries of the *same* task instance.
+        which does not persist across separate eager `.apply()` calls the
+        way it would across real broker redeliveries of the same task.
+
+        Note: the exception that ultimately propagates is
+        `ThirdPartyEmailError` (the original failure), not
+        `MaxRetriesExceededError`. Celery's `Task.retry(exc=exc)` re-raises
+        the *original* exception once retries are exhausted whenever an
+        `exc` is supplied — `MaxRetriesExceededError` is only raised when
+        `retry()` is called without one. `jobqueue/tasks.py` checks
+        `self.request.retries >= self.max_retries` explicitly for this
+        reason rather than relying on catching `MaxRetriesExceededError`.
         """
         original_max_retries = tasks.send_transactional_email.max_retries
         tasks.send_transactional_email.max_retries = 0
@@ -150,7 +158,7 @@ class JobQueueBurstTests(TestCase):
                 "jobqueue.tasks.send_via_provider",
                 side_effect=tasks.ThirdPartyEmailError("provider is down"),
             ):
-                with self.assertRaises(MaxRetriesExceededError):
+                with self.assertRaises(tasks.ThirdPartyEmailError):
                     tasks.send_transactional_email.apply(
                         args=["always-fails@example.com", "Subject", "Body"]
                     ).get()

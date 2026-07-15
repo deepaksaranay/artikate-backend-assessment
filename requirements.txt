@@ -4,6 +4,6 @@ celery==5.4.0
 redis==5.0.4
 django-silk==5.1.0
 fakeredis==2.23.2
-lupa==2.1
+lupa>=2.0
 pytest==8.2.0
 pytest-django==4.8.0
