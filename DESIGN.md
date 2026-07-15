@@ -10,7 +10,7 @@ retried without being lost.
 
 | Option | Verdict | Why |
 |---|---|---|
-| **Celery + Redis** (chosen) | ✅ | Mature retry/backoff primitives (`autoretry_for`, `retry_backoff`), `acks_late` for crash safety, and Redis is already required for the rate limiter — no second infra dependency. |
+| **Celery + Redis** (chosen) | ✅ | Mature retry/backoff primitives (`retry_backoff`, `retry_jitter`, explicit `self.retry()`), `acks_late` for crash safety, and Redis is already required for the rate limiter — no second infra dependency. |
 | **Django Q / Django Q2** | ❌ | Simpler setup, but weaker retry semantics (no built-in exponential backoff with jitter) and a smaller ecosystem for monitoring (no Flower equivalent). For a system that must survive worker crashes with guaranteed retry behaviour, Celery's more battle-tested crash/redelivery model matters more than Django Q's lower setup cost. |
 | **Custom (DB-backed queue, e.g. a `Job` model polled by a cron/loop)** | ❌ | Full control, but we'd be re-implementing broker semantics (visibility timeouts, redelivery, worker concurrency) that Celery+Redis already solve correctly. Justifiable only if we couldn't run a broker at all. Given Redis is already a hard requirement for the rate limiter, this trade-off doesn't pay for itself here. |
 
@@ -62,7 +62,8 @@ retry loop on conflict; the Lua script needs none.
 **3. Behaviour under Redis failure**
 
 **Fails closed.** If `try_acquire()` raises a connection error, the task
-lets that exception propagate and Celery's `autoretry_for` will retry the
+lets that exception propagate and Celery's configured `retry_backoff`/
+`max_retries` will retry the
 task shortly rather than treating a Redis outage as "rate limit not
 applicable, send anyway." Failing open would risk exceeding the
 provider's 200/minute cap the moment Redis has a blip — and provider caps

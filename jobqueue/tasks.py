@@ -20,7 +20,6 @@ import logging
 
 import redis
 from celery import shared_task
-from celery.exceptions import MaxRetriesExceededError
 from django.conf import settings
 
 from .rate_limiter import get_rate_limiter
@@ -53,7 +52,6 @@ def send_via_provider(to_email: str, subject: str, body: str) -> None:
 @shared_task(
     bind=True,
     acks_late=True,
-    autoretry_for=(ThirdPartyEmailError,),
     retry_backoff=True,       # exponential backoff: 1s, 2s, 4s, 8s, ...
     retry_backoff_max=600,    # cap backoff at 10 minutes
     retry_jitter=True,        # avoid thundering-herd retries across many jobs
@@ -79,11 +77,20 @@ def send_transactional_email(self, to_email: str, subject: str, body: str):
     try:
         send_via_provider(to_email, subject, body)
     except ThirdPartyEmailError as exc:
-        try:
-            raise self.retry(exc=exc)
-        except MaxRetriesExceededError:
+        # IMPORTANT (discovered by actually running this against real
+        # Celery, not just reasoning about the docs): Task.retry(exc=exc)
+        # does NOT raise MaxRetriesExceededError once retries are
+        # exhausted when an `exc` is supplied — Celery instead re-raises
+        # the *original* exception via `raise_with_context(exc)`. Catching
+        # `MaxRetriesExceededError` around this call, which an earlier
+        # version of this file did, is therefore dead code: it can never
+        # fire, and the dead-letter path silently never runs. We check
+        # the retry count explicitly instead, which works regardless of
+        # which exception type Celery chooses to surface.
+        if self.request.retries >= self.max_retries:
             _send_to_dead_letter(to_email, subject, body, reason=str(exc))
             raise
+        raise self.retry(exc=exc)
 
 
 def _send_to_dead_letter(to_email: str, subject: str, body: str, reason: str):
