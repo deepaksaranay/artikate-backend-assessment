@@ -66,6 +66,14 @@ or, equivalently:
 pytest
 ```
 
+**If `pip install lupa` fails to build on your machine:** `lupa` (needed
+so `fakeredis` can support the Lua script the rate limiter uses in
+`jobqueue/tests/test_job_queue.py`) ships prebuilt wheels for common
+platforms, so `pip install -r requirements.txt` should just work on
+Windows/macOS/Linux with a recent Python. If it still fails to build in
+your environment, the Section 2 tests are the only ones affected —
+Sections 1 and 3 don't depend on it and will still pass.
+
 **Note on Section 2's tests:** they run Celery in eager mode
 (`CELERY_TASK_ALWAYS_EAGER=True`, set only inside the test via
 `@override_settings`, not globally) and back Redis with `fakeredis`, so

@@ -36,9 +36,18 @@ MIDDLEWARE = [
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "silk.middleware.SilkyMiddleware",
-    # Section 3: tenant resolution must run before any view/ORM access.
-    "tenants.middleware.TenantMiddleware",
 ]
+
+# NOTE on tenants.middleware.TenantMiddleware:
+# Deliberately NOT wired into the global MIDDLEWARE list above. This
+# project demonstrates three independent sections (orders / jobqueue /
+# tenants) sharing one Django project for convenience; if TenantMiddleware
+# ran globally it would 400 every request to Section 1's /api/orders/...
+# endpoints (and /admin/, /silk/) since those requests carry no tenant
+# header/subdomain. In a real single-purpose multi-tenant SaaS app this
+# middleware WOULD be global — here it is fully implemented and exercised
+# directly by tenants/tests/test_middleware.py instead, so it doesn't
+# collide with the other sections' endpoints.
 
 ROOT_URLCONF = "config.urls"
 
