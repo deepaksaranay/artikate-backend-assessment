@@ -83,4 +83,6 @@ class SlidingWindowRateLimiter:
 
 
 def get_rate_limiter() -> SlidingWindowRateLimiter:
-    return SlidingWindowRateLimiter()
+    return SlidingWindowRateLimiter(
+        window_seconds=getattr(settings, "EMAIL_RATE_LIMIT_WINDOW_SECONDS", 60)
+    )
